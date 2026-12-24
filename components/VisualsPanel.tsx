@@ -54,18 +54,6 @@ export const VisualsPanel: React.FC<VisualsPanelProps> = ({
   // --- Infographic Handlers ---
 
   const handleGenerateInfographic = async () => {
-    // API Key check for Pro model
-    if (quality === 'pro') {
-      const aistudio = (window as any).aistudio;
-      if (aistudio) {
-        const hasKey = await aistudio.hasSelectedApiKey();
-        if (!hasKey) {
-          const success = await aistudio.openSelectKey();
-          if (!success) return; // User cancelled
-        }
-      }
-    }
-
     setLoadingInfographic(true);
     setErrorInfographic(null);
     try {
@@ -79,17 +67,7 @@ export const VisualsPanel: React.FC<VisualsPanelProps> = ({
       });
       setGeneratedInfographic(imageBase64);
     } catch (err: any) {
-      // Check for API key permissions issues (404 Not Found often means model not accessible/key invalid for model)
-      if (err.message && (err.message.includes("Requested entity was not found") || err.message.includes("404"))) {
-         // Ask user to re-select key
-         setErrorInfographic("Model access failed. Please select a valid paid API key.");
-         const aistudio = (window as any).aistudio;
-         if (aistudio) {
-             await aistudio.openSelectKey();
-         }
-      } else {
-         setErrorInfographic(err.message || "Failed to generate image.");
-      }
+      setErrorInfographic(err.message || "Failed to generate image.");
     } finally {
       setLoadingInfographic(false);
     }
@@ -97,18 +75,6 @@ export const VisualsPanel: React.FC<VisualsPanelProps> = ({
 
   const handleFineTune = async () => {
     if (!generatedInfographic || !fineTunePrompt.trim()) return;
-
-    // API Key check for Pro model fine-tuning
-    if (quality === 'pro') {
-      const aistudio = (window as any).aistudio;
-      if (aistudio) {
-        const hasKey = await aistudio.hasSelectedApiKey();
-        if (!hasKey) {
-          const success = await aistudio.openSelectKey();
-          if (!success) return;
-        }
-      }
-    }
 
     setIsFineTuning(true);
     setErrorInfographic(null);
@@ -122,15 +88,7 @@ export const VisualsPanel: React.FC<VisualsPanelProps> = ({
       setGeneratedInfographic(newImage);
       setFineTunePrompt('');
     } catch (err: any) {
-      if (err.message && (err.message.includes("Requested entity was not found") || err.message.includes("404"))) {
-         setErrorInfographic("Model access failed. Please select a valid paid API key.");
-         const aistudio = (window as any).aistudio;
-         if (aistudio) {
-             await aistudio.openSelectKey();
-         }
-      } else {
-         setErrorInfographic(err.message || "Failed to edit image.");
-      }
+      setErrorInfographic(err.message || "Failed to edit image.");
     } finally {
       setIsFineTuning(false);
     }

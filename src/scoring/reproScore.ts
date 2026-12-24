@@ -1,4 +1,4 @@
-import { ProtocolExtraction, ReproScore } from "../../types/protocol";
+import type { ProtocolExtraction, ReproScore } from "../../types/protocol";
 
 export const calculateReproScore = (data: ProtocolExtraction): ReproScore => {
   // 1. Materials Score: Fraction of materials with vendor or identifier
@@ -42,18 +42,18 @@ export const calculateReproScore = (data: ProtocolExtraction): ReproScore => {
     controlsScore = hasReplicates ? 100 : 50; // Partial credit if controls exist but no replicate detail
   }
 
-  // 4. QC Score: 100 if QC checks exist with acceptance criteria
+  // 4. QC Score: Fractional coverage of QC checks carrying acceptance criteria (50% base for having checks + 50% for criteria)
   let qcScore = 0;
   if (data.qc_checks.length > 0) {
-    const hasCriteria = data.qc_checks.some((qc) => qc.acceptance_criteria !== null);
-    qcScore = hasCriteria ? 100 : 50;
+    const withCriteria = data.qc_checks.filter((qc) => qc.acceptance_criteria !== null).length;
+    qcScore = Math.round(50 + (withCriteria / data.qc_checks.length) * 50);
   }
 
-  // 5. Analysis Score: 100 if software exists with version
+  // 5. Analysis Score: Fractional coverage of software carrying version numbers (50% base + 50% versioned)
   let analysisScore = 0;
   if (data.analysis.software.length > 0) {
-    const hasVersion = data.analysis.software.some((s) => s.version !== null);
-    analysisScore = hasVersion ? 100 : 50;
+    const withVersion = data.analysis.software.filter((s) => s.version !== null).length;
+    analysisScore = Math.round(50 + (withVersion / data.analysis.software.length) * 50);
   }
 
   // 6. Ambiguity Penalty: -2 per ambiguity, max -10

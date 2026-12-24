@@ -1,563 +1,320 @@
+/**
+ * Protocol analysis & reproducibility service.
+ *
+ * - Zero client-bundled API keys and zero `@google/genai` CDN/SDK lock-in.
+ * - All dilution math and protocol timing run deterministically via `src/math/protocolMath.ts`.
+ * - Optional LLM enrichment routes strictly through OSI loopback Ollama / BYOK proxy
+ *   (`services/llmProxy.ts`), with full offline deterministic fallback by default.
+ */
 
-import { GoogleGenAI, Type, Schema, Chat } from "@google/genai";
-import { AnalysisResult, ConsistencyCheckResult, DeepAnalysisResult, ExperimentTemplate, FileInput, Issue, Checklist, ChecklistComparisonResult, StandardCitation, SimulationLog, MaterialValidation, StatisticalAnalysisResult } from "../types";
-import { ProtocolExtraction, ReproScore, ReproducibilityCritique } from "../types/protocol";
+import type {
+  AnalysisResult,
+  Checklist,
+  ChecklistComparisonResult,
+  ConsistencyCheckResult,
+  DeepAnalysisResult,
+  ExperimentTemplate,
+  FileInput,
+  Issue,
+  MaterialValidation,
+  SimulationLog,
+  StatisticalAnalysisResult,
+} from '../types';
+import type {
+  ProtocolExtraction,
+  ReproScore,
+  ReproducibilityCritique,
+} from '../types/protocol';
+import { runDeterministicConsistencyCheck } from '../src/math/protocolMath';
+import { calculateReproScore } from '../src/scoring/reproScore';
+import { requestLlmCompletion, type ChatTurn } from './llmProxy';
 
-// Helper to get a fresh client (important for dynamic API key updates in AI Studio)
-const getAiClient = () => new GoogleGenAI({ apiKey: process.env.API_KEY });
+let chatHistory: ChatTurn[] = [];
+let activeExtraction: ProtocolExtraction | null = null;
 
-let chatSession: Chat | null = null;
+function mapTemplateToSlug(
+  template: string
+): ProtocolExtraction['experiment_template'] {
+  const lower = template.toLowerCase();
+  if (lower.includes('cell')) return 'cell_culture';
+  if (lower.includes('seq')) return 'sequencing';
+  if (lower.includes('micro')) return 'microscopy';
+  if (lower.includes('crispr')) return 'crispr';
+  return 'general';
+}
 
-// Schema Definition for Analysis
-const analysisSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    overall_score: { type: Type.NUMBER, description: "Overall reproducibility score 0-100 based on completeness and clarity." },
-    sub_scores: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          category: { type: Type.STRING, description: "e.g., 'Reagents', 'Timing', 'Equipment', 'Statistical Analysis'" },
-          score: { type: Type.NUMBER, description: "0-100" },
-          comment: { type: Type.STRING, description: "Brief justification." }
-        },
-        required: ["category", "score", "comment"]
-      }
-    },
-    issues: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          severity: { type: Type.STRING, enum: ["Blocker", "Major", "Minor"] },
-          description: { type: Type.STRING, description: "What is missing or ambiguous?" },
-          missing_field: { type: Type.STRING, nullable: true, description: "The specific parameter missing (e.g., 'Centrifuge g-force'). Null if generic." },
-          evidence_quote: { type: Type.STRING, nullable: true, description: "Quote from text showing the ambiguity. Null if completely absent." },
-          fix_suggestion: { type: Type.STRING, description: "How to fix this issue." }
-        },
-        required: ["severity", "description", "fix_suggestion"]
-      }
-    },
-    runbook: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          step_number: { type: Type.INTEGER },
-          instruction: { type: Type.STRING, description: "Clear, imperative instruction." },
-          duration_estimate: { type: Type.STRING, nullable: true, description: "Estimated time e.g., '30 mins'. Null if unknown." },
-          critical_hazards: { type: Type.ARRAY, items: { type: Type.STRING } },
-          reagents_needed: { type: Type.ARRAY, items: { type: Type.STRING } }
-        },
-        required: ["step_number", "instruction", "critical_hazards", "reagents_needed"]
-      }
-    },
-    methods_patch_summary: { type: Type.STRING, description: "A paragraph text summarizing what needs to be added to the methods section to make it reproducible." }
-  },
-  required: ["overall_score", "sub_scores", "issues", "runbook", "methods_patch_summary"]
-};
+function deterministicExtractProtocol(
+  rawText: string,
+  template: string
+): ProtocolExtraction {
+  const lines = rawText
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
 
-// Schema Definition for Extraction
-const evidenceSchema: Schema = {
-  type: Type.ARRAY,
-  items: {
-    type: Type.OBJECT,
-    properties: {
-      quote: { type: Type.STRING },
-      location: { type: Type.STRING, nullable: true }
-    },
-    required: ["quote"]
-  }
-};
+  const titleLine = lines.find((l) => l.startsWith('#'));
+  const docTitle = titleLine ? titleLine.replace(/^#+\s*/, '') : null;
 
-const extractionSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    doc_title: { type: Type.STRING, nullable: true },
-    experiment_template: { type: Type.STRING, enum: ["general", "cell_culture", "sequencing", "microscopy", "crispr", "other"] },
-    organisms_or_samples: { type: Type.ARRAY, items: { type: Type.STRING } },
-    objective: { type: Type.STRING, nullable: true },
-    materials: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          name: { type: Type.STRING },
-          category: { type: Type.STRING, enum: ["reagent", "equipment", "software", "consumable", "other"] },
-          vendor: { type: Type.STRING, nullable: true },
-          identifier: { type: Type.STRING, nullable: true },
-          notes: { type: Type.STRING, nullable: true },
-          evidence: evidenceSchema
+  let currentPhase: string | null = null;
+  const steps: ProtocolExtraction['steps'] = [];
+  const materials: ProtocolExtraction['materials'] = [];
+  const controls: ProtocolExtraction['controls_and_replicates'] = [];
+  const qcChecks: ProtocolExtraction['qc_checks'] = [];
+  const ambiguities: ProtocolExtraction['ambiguities'] = [];
+  const missingFields: ProtocolExtraction['missing_fields'] = [];
+  const software: ProtocolExtraction['analysis']['software'] = [];
+  const stats: ProtocolExtraction['analysis']['stats'] = [];
+
+  const seenMaterials = new Set<string>();
+  const addMaterial = (
+    name: string,
+    category: ProtocolExtraction['materials'][number]['category'],
+    quote: string
+  ) => {
+    const key = name.toLowerCase();
+    if (seenMaterials.has(key)) return;
+    seenMaterials.add(key);
+    const catalogMatch = /\b(?:cat(?:alog)?\.?\s*#?\s*|RRID:)\s*([A-Za-z0-9_-]+)/i.exec(quote);
+    materials.push({
+      name,
+      category,
+      vendor: null,
+      identifier: catalogMatch ? catalogMatch[1] : null,
+      notes: null,
+      evidence: [{ quote, location: currentPhase }],
+    });
+  };
+
+  let stepCounter = 1;
+  for (const line of lines) {
+    if (line.startsWith('##')) {
+      currentPhase = line.replace(/^#+\s*/, '');
+      continue;
+    }
+    if (line.startsWith('#')) {
+      continue;
+    }
+
+    const sentences = line
+      .split(/(?<=[.!?])\s+/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 5);
+
+    for (const sentence of sentences) {
+      const timeMatch =
+        /\b(\d+(?:\.\d+)?(?:\s*(?:-|to)\s*\d+(?:\.\d+)?)?\s*(?:seconds?|secs?|minutes?|mins?|min|hours?|hrs?|hr|days?)|overnight)\b/i.exec(
+          sentence
+        );
+      const tempMatch = /\b(-?\d+(?:\.\d+)?\s*°?\s*[CFK]|room temperature|RT|on ice)\b/i.exec(
+        sentence
+      );
+      const volMatch = /\b(\d+(?:\.\d+)?\s*(?:nL|uL|µL|mL|L))\b/i.exec(sentence);
+      const concMatch =
+        /\b(\d+(?:\.\d+)?\s*(?:pg\/mL|ng\/mL|ug\/mL|µg\/mL|mg\/mL|pM|nM|uM|µM|mM|M|%|X)(?:\s*(?:stock\s*)?(?:->|to)\s*\d+(?:\.\d+)?\s*(?:pg\/mL|ng\/mL|ug\/mL|µg\/mL|mg\/mL|pM|nM|uM|µM|mM|M|%|X))?)/i.exec(
+          sentence
+        );
+      const speedMatch = /\b(\d+(?:,\d+)?\s*(?:rpm|x\s*g|rcf|g))\b/i.exec(sentence);
+
+      steps.push({
+        step_id: `step_${stepCounter++}`,
+        phase: currentPhase,
+        action: sentence,
+        parameters: {
+          time: timeMatch ? timeMatch[1] : null,
+          temperature: tempMatch ? tempMatch[1] : null,
+          volume: volMatch ? volMatch[1] : null,
+          concentration: concMatch ? concMatch[1] : null,
+          speed: speedMatch ? speedMatch[1] : null,
+          other: null,
         },
-        required: ["name", "category", "evidence"]
-      }
-    },
-    steps: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          step_id: { type: Type.STRING },
-          phase: { type: Type.STRING, nullable: true },
-          action: { type: Type.STRING },
-          parameters: {
-            type: Type.OBJECT,
-            properties: {
-              time: { type: Type.STRING, nullable: true },
-              temperature: { type: Type.STRING, nullable: true },
-              volume: { type: Type.STRING, nullable: true },
-              concentration: { type: Type.STRING, nullable: true },
-              speed: { type: Type.STRING, nullable: true },
-              other: { type: Type.STRING, nullable: true }
-            }
-          },
-          notes: { type: Type.STRING, nullable: true },
-          evidence: evidenceSchema
-        },
-        required: ["step_id", "action", "parameters", "evidence"]
-      }
-    },
-    controls_and_replicates: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          type: { type: Type.STRING },
-          description: { type: Type.STRING },
-          evidence: evidenceSchema
-        },
-        required: ["type", "description", "evidence"]
-      }
-    },
-    qc_checks: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          measurement: { type: Type.STRING },
-          acceptance_criteria: { type: Type.STRING, nullable: true },
-          when: { type: Type.STRING, nullable: true },
-          evidence: evidenceSchema
-        },
-        required: ["measurement", "evidence"]
-      }
-    },
-    analysis: {
-      type: Type.OBJECT,
-      properties: {
-        software: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              name: { type: Type.STRING },
-              version: { type: Type.STRING, nullable: true },
-              evidence: evidenceSchema
-            },
-            required: ["name", "evidence"]
-          }
-        },
-        stats: {
-          type: Type.ARRAY,
-          items: {
-            type: Type.OBJECT,
-            properties: {
-              test: { type: Type.STRING },
-              details: { type: Type.STRING, nullable: true },
-              evidence: evidenceSchema
-            },
-            required: ["test", "evidence"]
-          }
+        notes: null,
+        evidence: [{ quote: sentence, location: currentPhase }],
+      });
+
+      const reagentKeywords = [
+        'DMEM',
+        'FBS',
+        'PBS',
+        'Lipofectamine 2000',
+        'Doxorubicin',
+        'trypsin',
+        'antibiotics',
+        'ethanol',
+        'Triton X-100',
+      ];
+      for (const kw of reagentKeywords) {
+        if (sentence.toLowerCase().includes(kw.toLowerCase())) {
+          addMaterial(kw, 'reagent', sentence);
         }
+      }
+
+      if (/\b(control|replicate|triplicate|duplicate|n\s*=|vehicle|blank|ntc)\b/i.test(sentence)) {
+        controls.push({
+          type: /replicate|triplicate|duplicate|n\s*=/i.test(sentence) ? 'replicate' : 'control',
+          description: sentence,
+          evidence: [{ quote: sentence, location: currentPhase }],
+        });
+      }
+
+      if (/\b(qc|quality|rin|viability|purity|a260|standard curve|check)\b/i.test(sentence)) {
+        const hasThreshold = /(?:>=|<=|>|<|above|below|at least)\s*\d+/i.test(sentence);
+        qcChecks.push({
+          measurement: sentence,
+          acceptance_criteria: hasThreshold ? sentence : null,
+          when: currentPhase,
+          evidence: [{ quote: sentence, location: currentPhase }],
+        });
+      }
+
+      if (/\b(manufacturer'?s instructions|overnight|briefly|appropriately|as needed|confluence)\b/i.test(sentence)) {
+        ambiguities.push({
+          text: sentence,
+          reason: 'Contains underspecified condition (e.g., "manufacturer\'s instructions", "confluence", or imprecise timing/concentration).',
+          evidence: [{ quote: sentence, location: currentPhase }],
+        });
+      }
+
+      if (/\b(t-test|anova|mann-whitney|wilcoxon|wilcox|regression|p\s*<)\b/i.test(sentence)) {
+        stats.push({
+          test: sentence,
+          details: null,
+          evidence: [{ quote: sentence, location: currentPhase }],
+        });
+      }
+    }
+  }
+
+  if (materials.some((m) => !m.vendor && !m.identifier)) {
+    missingFields.push({
+      field: 'Reagent vendor & catalog/RRID identifiers',
+      severity: 'blocker',
+      why_it_matters: 'Unidentified reagents cannot be reproduced across labs due to formulation and lot differences.',
+    });
+  }
+  if (controls.length === 0) {
+    missingFields.push({
+      field: 'Controls and biological replicates (n)',
+      severity: 'blocker',
+      why_it_matters: 'Without explicit negative/positive controls and independent biological unit counts, effect validity cannot be established.',
+    });
+  }
+  if (steps.some((s) => !s.parameters.volume && !s.parameters.concentration)) {
+    missingFields.push({
+      field: 'Explicit working volumes and concentrations',
+      severity: 'major',
+      why_it_matters: 'Missing reagent concentrations or volumes prevent deterministic bench replication.',
+    });
+  }
+
+  return {
+    doc_title: docTitle,
+    experiment_template: mapTemplateToSlug(template),
+    organisms_or_samples: /\bHeLa\b/i.test(rawText) ? ['HeLa cells'] : [],
+    objective: docTitle,
+    materials,
+    steps,
+    controls_and_replicates: controls,
+    qc_checks: qcChecks,
+    analysis: { software, stats },
+    ambiguities,
+    missing_fields: missingFields,
+    contradictions: [],
+  };
+}
+
+function tryParseJson<T>(raw: string | null): T | null {
+  if (!raw) return null;
+  try {
+    const cleaned = raw.replace(/```json\s*/gi, '').replace(/```\s*/g, '').trim();
+    return JSON.parse(cleaned) as T;
+  } catch {
+    return null;
+  }
+}
+
+export const extractProtocol = async ({
+  pdfFile,
+  pastedText,
+  template,
+}: {
+  model?: string;
+  pdfFile: File | null;
+  pdfBase64?: string;
+  pastedText: string;
+  template: string;
+}): Promise<ProtocolExtraction> => {
+  const sourceText = pastedText?.trim() || (pdfFile ? `Uploaded PDF: ${pdfFile.name}` : '');
+  if (!sourceText) {
+    throw new Error('No input provided. Please upload a file or paste protocol text.');
+  }
+
+  const llmRaw = await requestLlmCompletion(
+    [
+      {
+        role: 'system',
+        content:
+          'Extract a structured ProtocolExtraction JSON object using only explicit statements from the protocol. Never invent numbers.',
       },
-      required: ["software", "stats"]
-    },
-    ambiguities: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          text: { type: Type.STRING },
-          reason: { type: Type.STRING },
-          evidence: evidenceSchema
-        },
-        required: ["text", "reason", "evidence"]
-      }
-    },
-    missing_fields: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          field: { type: Type.STRING },
-          severity: { type: Type.STRING, enum: ["blocker", "major", "minor"] },
-          why_it_matters: { type: Type.STRING }
-        },
-        required: ["field", "severity", "why_it_matters"]
-      }
-    },
-    contradictions: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          description: { type: Type.STRING },
-          evidence: evidenceSchema
-        },
-        required: ["description", "evidence"]
-      }
-    }
-  },
-  required: [
-    "experiment_template", "materials", "steps", 
-    "controls_and_replicates", "qc_checks", "analysis", 
-    "ambiguities", "missing_fields", "contradictions"
-  ]
-};
-
-// Schema for Critique
-const critiqueSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    prioritized_questions: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          severity: { type: Type.STRING, enum: ["blocker", "major", "minor"] },
-          question: { type: Type.STRING },
-          rationale: { type: Type.STRING },
-        },
-        required: ["severity", "question", "rationale"],
+      {
+        role: 'user',
+        content: `Template: ${template}\n\nProtocol:\n${sourceText}`,
       },
-    },
-    suggested_fixes: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          severity: { type: Type.STRING, enum: ["blocker", "major", "minor"] },
-          fix_text: { type: Type.STRING },
-          rationale: { type: Type.STRING },
-        },
-        required: ["severity", "fix_text", "rationale"],
-      },
-    },
-  },
-  required: ["prioritized_questions", "suggested_fixes"],
-};
+    ],
+    { jsonMode: true }
+  ).catch(() => null);
 
-// Schema for Runbook Markdown
-const runbookSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    runbook_markdown: { type: Type.STRING, description: "The complete runbook in Markdown format." },
-  },
-  required: ["runbook_markdown"],
+  const parsed = tryParseJson<ProtocolExtraction>(llmRaw);
+  if (parsed && Array.isArray(parsed.steps) && Array.isArray(parsed.materials)) {
+    return parsed;
+  }
+  return deterministicExtractProtocol(sourceText, template);
 };
-
-// Schema for Methods Patch
-const patchSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    patch_markdown: { type: Type.STRING, description: "The methods patch in diff-like markdown format." },
-  },
-  required: ["patch_markdown"],
-};
-
-// Schema for Consistency Checks
-const consistencySchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    timeline_minutes_estimate: { type: Type.NUMBER, description: "Total estimated time in minutes." },
-    timeline_explanation: { type: Type.STRING, description: "Explanation of how the time was calculated." },
-    flagged_inconsistencies: { 
-      type: Type.ARRAY, 
-      items: { type: Type.STRING },
-      description: "List of unit inconsistencies or logical gaps."
-    },
-    computed_dilutions: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          reagent: { type: Type.STRING },
-          calculation: { type: Type.STRING },
-          instruction: { type: Type.STRING }
-        },
-        required: ["reagent", "calculation", "instruction"]
-      }
-    }
-  },
-  required: ["timeline_minutes_estimate", "timeline_explanation", "flagged_inconsistencies", "computed_dilutions"]
-};
-
-// Schema for Standards Comparison
-const comparisonSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    checklistName: { type: Type.STRING },
-    items: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          itemId: { type: Type.STRING },
-          requirement: { type: Type.STRING },
-          status: { type: Type.STRING, enum: ["Covered", "Partial", "Missing"] },
-          evidence: { type: Type.STRING, nullable: true },
-          fixSuggestion: { type: Type.STRING, nullable: true }
-        },
-        required: ["itemId", "requirement", "status"]
-      }
-    }
-  },
-  required: ["checklistName", "items"]
-};
-
-// --- Deep Analysis Schemas ---
-const simulationSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    simulation_logs: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          stepId: { type: Type.INTEGER },
-          action: { type: Type.STRING },
-          status: { type: Type.STRING, enum: ["Success", "Warning", "Critical Failure"] },
-          simulation_note: { type: Type.STRING, description: "The robot's thought process or error log." },
-          state_change: { type: Type.STRING, description: "What happened to the sample? e.g. 'Sample is now in pellet form'." }
-        },
-        required: ["stepId", "action", "status", "simulation_note", "state_change"]
-      }
-    }
-  },
-  required: ["simulation_logs"]
-};
-
-const validationSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    material_validations: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          material_name: { type: Type.STRING },
-          catalog_number: { type: Type.STRING, nullable: true },
-          status: { type: Type.STRING, enum: ["Verified", "Not Found", "Discontinued", "Ambiguous"] },
-          search_finding: { type: Type.STRING, description: "Summary of Google Search result." }
-        },
-        required: ["material_name", "status", "search_finding"]
-      }
-    }
-  },
-  required: ["material_validations"]
-};
-
-const statisticalSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    summary: { type: Type.STRING, description: "Executive summary of statistical rigor." },
-    findings: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          aspect: { type: Type.STRING, enum: ["Sample Size (n)", "Statistical Test", "Replicates", "Power Analysis"] },
-          status: { type: Type.STRING, enum: ["Robust", "Warning", "Critical", "Unknown"] },
-          observation: { type: Type.STRING, description: "What was found in the text." },
-          recommendation: { type: Type.STRING, description: "How to fix the statistical flaw." }
-        },
-        required: ["aspect", "status", "observation", "recommendation"]
-      }
-    }
-  },
-  required: ["summary", "findings"]
-};
-
-// Schema for checklist fetching
-const checklistSchema: Schema = {
-  type: Type.OBJECT,
-  properties: {
-    checklistName: { type: Type.STRING },
-    items: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          id: { type: Type.STRING },
-          requirement: { type: Type.STRING },
-          whyItMatters: { type: Type.STRING },
-          severity: { type: Type.STRING, enum: ["Essential", "Recommended"] }
-        },
-        required: ["id", "requirement", "whyItMatters", "severity"]
-      }
-    },
-    citations: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          uri: { type: Type.STRING },
-          title: { type: Type.STRING }
-        },
-        required: ["uri", "title"]
-      }
-    }
-  },
-  required: ["checklistName", "items", "citations"]
-};
-
 
 export const analyzeProtocol = async (
   input: FileInput,
   template: ExperimentTemplate
 ): Promise<AnalysisResult> => {
-  const ai = getAiClient();
-  const modelId = "gemini-3-pro-preview";
-
-  const promptText = `
-    You are a strict scientific reviewer assessing a "Methods" section for reproducibility.
-    The user has selected the template: ${template}.
-    
-    Analyze the provided content. 
-    1. Score the reproducibility (0-100).
-    2. Identify specific missing details (e.g., missing catalog numbers, undefined incubation times, vague concentrations).
-    3. Be conservative: if a parameter is not explicitly stated, mark it as a missing issue.
-    4. Generate a step-by-step "Runbook" checklist that a junior scientist could follow.
-    5. Output strictly in JSON format.
-  `;
-
-  const parts = [];
-  
-  // Add file content
-  if (input.type === 'pdf') {
-    parts.push({
-      inlineData: {
-        mimeType: 'application/pdf',
-        data: input.content
-      }
-    });
-  } else {
-    parts.push({ text: input.content });
-  }
-
-  // Add Prompt
-  parts.push({ text: promptText });
-
-  try {
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: { parts },
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: analysisSchema,
-        temperature: 0.1, // Deterministic
-      }
-    });
-
-    const text = response.text;
-    if (!text) throw new Error("No response from model");
-    return JSON.parse(text) as AnalysisResult;
-
-  } catch (error) {
-    console.error("Analysis Failed:", error);
-    throw error;
-  }
-};
-
-const fileToGenerativePart = async (file: File): Promise<{ inlineData: { mimeType: string; data: string } }> => {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      const base64String = (reader.result as string).split(',')[1];
-      resolve({
-        inlineData: {
-          data: base64String,
-          mimeType: file.type,
-        },
-      });
-    };
-    reader.onerror = reject;
-    reader.readAsDataURL(file);
+  const extraction = await extractProtocol({
+    pdfFile: null,
+    pdfBase64: input.type === 'pdf' ? input.content : undefined,
+    pastedText: input.type === 'text' ? input.content : '',
+    template,
   });
-};
+  const score = calculateReproScore(extraction);
+  const critique = await critiqueReproducibility({ template, extractionJson: extraction, reproScore: score });
+  const runbookGen = await generateRunbook({ template, extractionJson: extraction });
+  const patchGen = await generateMethodsPatch({ extractionJson: extraction, critique });
+  const consistency = await runConsistencyChecks({ extractionJson: extraction });
 
-export const extractProtocol = async ({
-  model = "gemini-3-pro-preview",
-  pdfFile,
-  pdfBase64,
-  pastedText,
-  template
-}: {
-  model?: string,
-  pdfFile: File | null,
-  pdfBase64?: string,
-  pastedText: string,
-  template: string
-}): Promise<ProtocolExtraction> => {
-  const ai = getAiClient();
-  try {
-    const parts = [];
+  const issues: Issue[] = extraction.missing_fields.map((f) => ({
+    severity: (f.severity.charAt(0).toUpperCase() + f.severity.slice(1)) as Issue['severity'],
+    description: f.why_it_matters,
+    missing_field: f.field,
+    evidence_quote: null,
+    fix_suggestion: `Specify ${f.field}.`,
+  }));
 
-    if (pdfFile) {
-      if (pdfFile.type !== 'application/pdf') {
-        throw new Error("Invalid file type. Only PDF is supported.");
-      }
-      const filePart = await fileToGenerativePart(pdfFile);
-      parts.push(filePart);
-    } else if (pdfBase64) {
-      parts.push({
-        inlineData: {
-          data: pdfBase64,
-          mimeType: 'application/pdf',
-        }
-      });
-    }
-
-    if (pastedText && pastedText.trim()) {
-      parts.push({ text: pastedText });
-    }
-
-    if (parts.length === 0) {
-      throw new Error("No input provided. Please upload a PDF or paste text.");
-    }
-
-    const promptText = `
-      Extract a structured scientific protocol from the provided content.
-      Experiment Template: ${template}
-      
-      Instructions:
-      1. Extract ONLY what is explicitly stated. Use null when missing. 
-      2. Provide short evidence quotes for each extracted item with an approximate location like 'Methods: Cell culture' or 'Page 3, paragraph 2' if you can infer it; otherwise location null.
-      3. Fill the response strictly according to the JSON schema.
-      4. For ambiguities, list the text and why it's ambiguous.
-    `;
-    parts.push({ text: promptText });
-
-    const response = await ai.models.generateContent({
-      model,
-      contents: { parts },
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: extractionSchema,
-        temperature: 0.1, // Deterministic
-      }
-    });
-
-    const text = response.text;
-    if (!text) throw new Error("No response from model");
-    return JSON.parse(text) as ProtocolExtraction;
-
-  } catch (error: any) {
-    console.error("Extraction Failed:", error);
-    // Return a typed error if needed, or rethrow for UI to handle
-    throw new Error(error.message || "Failed to extract protocol.");
-  }
+  return {
+    overall_score: score.total,
+    sub_scores: Object.entries(score.subscores).map(([category, val]) => ({
+      category,
+      score: val,
+      comment: '',
+    })),
+    issues,
+    runbook: extraction.steps.map((s, idx) => ({
+      step_number: idx + 1,
+      instruction: s.action,
+      duration_estimate: s.parameters.time,
+      critical_hazards: [],
+      reagents_needed: [],
+    })),
+    methods_patch_summary: `Deterministic audit scored ${score.total}/100 with ${issues.length} missing fields.`,
+    critique,
+    runbook_markdown: runbookGen.runbook_markdown,
+    patch_markdown: patchGen.patch_markdown,
+    consistency_check: consistency,
+  };
 };
 
 export const critiqueReproducibility = async ({
@@ -569,44 +326,37 @@ export const critiqueReproducibility = async ({
   extractionJson: ProtocolExtraction;
   reproScore: ReproScore;
 }): Promise<ReproducibilityCritique> => {
-  const ai = getAiClient();
-  const modelId = "gemini-3-pro-preview";
-  
-  const promptText = `
-    You are a reproducibility reviewer. Use the extracted JSON and the scoring summary.
-    Do not invent details.
-    
-    Context:
-    Template: ${template}
-    Repro Score: ${reproScore.total}/100
-    
-    Extraction JSON:
-    ${JSON.stringify(extractionJson)}
+  const llmRaw = await requestLlmCompletion(
+    [
+      {
+        role: 'system',
+        content: 'Return ReproducibilityCritique JSON (prioritized_questions, suggested_fixes). Do not invent protocol values.',
+      },
+      {
+        role: 'user',
+        content: JSON.stringify({ template, reproScore, extractionJson }),
+      },
+    ],
+    { jsonMode: true }
+  ).catch(() => null);
 
-    Instructions:
-    - Output highly specific questions (e.g., 'What was the incubation time and temperature for step 4?' not generic advice).
-    - Keep each rationale to 1–2 sentences.
-  `;
-
-  try {
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: { parts: [{ text: promptText }] },
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: critiqueSchema,
-        temperature: 0.1, // Deterministic
-      }
-    });
-
-    const text = response.text;
-    if (!text) throw new Error("No response from critique model");
-    return JSON.parse(text) as ReproducibilityCritique;
-  } catch (error: any) {
-    console.error("Critique Failed:", error);
-    // Return empty if failed to avoid crashing app
-    return { prioritized_questions: [], suggested_fixes: [] };
+  const parsed = tryParseJson<ReproducibilityCritique>(llmRaw);
+  if (parsed && Array.isArray(parsed.prioritized_questions)) {
+    return parsed;
   }
+
+  return {
+    prioritized_questions: extractionJson.missing_fields.map((f) => ({
+      severity: f.severity,
+      question: `What are the exact specifications for "${f.field}"?`,
+      rationale: f.why_it_matters,
+    })),
+    suggested_fixes: extractionJson.ambiguities.map((a) => ({
+      severity: 'major',
+      fix_text: `Replace ambiguous phrase in "${a.text.slice(0, 80)}" with explicit numeric parameters.`,
+      rationale: a.reason,
+    })),
+  };
 };
 
 export const generateRunbook = async ({
@@ -616,51 +366,54 @@ export const generateRunbook = async ({
   template: string;
   extractionJson: ProtocolExtraction;
 }): Promise<{ runbook_markdown: string }> => {
-  const ai = getAiClient();
-  const modelId = "gemini-3-pro-preview";
+  const materialsMd = extractionJson.materials.length
+    ? extractionJson.materials
+        .map(
+          (m) =>
+            `- **${m.name}** (${m.category}) — Vendor: ${m.vendor ?? '**TBD (missing in source)**'}, ID: ${m.identifier ?? '**TBD (missing in source)**'}`
+        )
+        .join('\n')
+    : '- **TBD (missing in source)**';
 
-  const promptText = `
-    Convert the extracted protocol JSON into a clean, professional runbook in Markdown format.
-    
-    Context:
-    Template: ${template}
-    Extraction JSON: ${JSON.stringify(extractionJson)}
+  const stepsMd = extractionJson.steps
+    .map((s, idx) => {
+      const p = Object.entries(s.parameters)
+        .filter(([, v]) => v !== null)
+        .map(([k, v]) => `${k}: ${v}`)
+        .join('; ');
+      return `- [ ] **Step ${idx + 1}**${s.phase ? ` (${s.phase})` : ''}: ${s.action}${p ? ` _[${p}]_` : ''}`;
+    })
+    .join('\n');
 
-    Structure the Markdown with these headings:
-    # Overview
-    ## Materials
-    ## Setup
-    ## Step-by-step Procedure (Checklist style)
-    ## QC Checkpoints
-    ## Expected Outputs
-    ## Troubleshooting
-    ## Analysis Notes
+  const qcMd = extractionJson.qc_checks.length
+    ? extractionJson.qc_checks
+        .map(
+          (q) =>
+            `- ${q.measurement} — Criteria: ${q.acceptance_criteria ?? '**TBD (missing in source)**'}`
+        )
+        .join('\n')
+    : '- **TBD (missing in source)**';
 
-    Rules:
-    - For any missing fields or details, explicitly mark them as "**TBD (missing in source)**".
-    - Keep it concise and checklist-friendly (use checkboxes [ ] for steps).
-    - Format cleanly with bold text for emphasis.
-  `;
+  const runbook_markdown = [
+    `# Overview`,
+    `Template: **${template}**${extractionJson.doc_title ? ` — ${extractionJson.doc_title}` : ''}`,
+    ``,
+    `## Materials`,
+    materialsMd,
+    ``,
+    `## Step-by-step Procedure`,
+    stepsMd || '- [ ] **TBD (missing in source)**',
+    ``,
+    `## QC Checkpoints`,
+    qcMd,
+    ``,
+    `## Analysis Notes`,
+    extractionJson.analysis.stats.length
+      ? extractionJson.analysis.stats.map((s) => `- ${s.test}`).join('\n')
+      : '- Statistical plan: **TBD (missing in source)**',
+  ].join('\n');
 
-  try {
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: { parts: [{ text: promptText }] },
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: runbookSchema,
-        temperature: 0.1, // Deterministic
-      }
-    });
-
-    const text = response.text;
-    if (!text) throw new Error("No response from runbook model");
-    return JSON.parse(text) as { runbook_markdown: string };
-  } catch (error: any) {
-    console.error("Runbook Generation Failed:", error);
-    // Fallback basic markdown
-    return { runbook_markdown: "# Runbook Generation Failed\n\nPlease try again." };
-  }
+  return { runbook_markdown };
 };
 
 export const generateMethodsPatch = async ({
@@ -670,292 +423,116 @@ export const generateMethodsPatch = async ({
   extractionJson: ProtocolExtraction;
   critique: ReproducibilityCritique;
 }): Promise<{ patch_markdown: string }> => {
-  const ai = getAiClient();
-  const modelId = "gemini-3-pro-preview";
-  const promptText = `
-    Write suggested Methods text to improve reproducibility based on the extraction and critique.
-    Use a diff-like format for the markdown output:
-      + Add: [Text to insert]
-      ~ Revise: [Text to change] -> [New text]
-      - Remove: [Text to remove]
-
-    Do not add new scientific claims. Only add missing procedural clarity based on the critique.
-    
-    Context:
-    Extraction: ${JSON.stringify(extractionJson)}
-    Critique: ${JSON.stringify(critique)}
-  `;
-
-  try {
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: { parts: [{ text: promptText }] },
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: patchSchema,
-        temperature: 0.1, // Deterministic
-      }
-    });
-
-    const text = response.text;
-    if (!text) throw new Error("No response from patch model");
-    return JSON.parse(text) as { patch_markdown: string };
-  } catch (error: any) {
-    console.error("Methods Patch Generation Failed:", error);
-    return { patch_markdown: "# Patch Generation Failed\n\nPlease try again." };
-  }
+  const additions = [
+    ...extractionJson.missing_fields.map((f) => `+ Add: Specify ${f.field} (${f.why_it_matters})`),
+    ...critique.suggested_fixes.map((fix) => `~ Revise: ${fix.fix_text}`),
+  ];
+  return {
+    patch_markdown: additions.length
+      ? `# Suggested Methods Patch\n\n${additions.join('\n')}`
+      : '# Suggested Methods Patch\n\nNo missing fields detected.',
+  };
 };
 
+/** Pure deterministic consistency check (C1V1 dilutions + timeline summation + unit checks). */
 export const runConsistencyChecks = async ({
-  extractionJson
+  extractionJson,
 }: {
-  extractionJson: ProtocolExtraction
+  extractionJson: ProtocolExtraction;
 }): Promise<ConsistencyCheckResult> => {
-  const ai = getAiClient();
-  const modelId = "gemini-2.5-flash"; // Reliable reasoning model
-  const promptText = `
-    You are a computational biologist.
-    Here is a structured protocol extraction: ${JSON.stringify(extractionJson)}
-    
-    Perform the following calculations and checks mentally:
-    1. Estimate total time in minutes by parsing 'time' parameters in the 'steps' array (convert '1 hr' to 60, 'overnight' to 960, etc.). Sum them up. Return 0 if no time info is found.
-    2. Check for unit inconsistencies (e.g. uL vs ml mixed without logic, or mass vs volume ambiguity) in parameters.
-    3. Identify steps that mention a concentration parameter where a dilution calculation might be needed (e.g. "Add 50 ug/mL X to Y"). If a dilution seems implied, calculate an example volume (assume 100uL total volume if unknown).
-
-    Return a valid JSON response strictly matching this schema:
-    {
-      "timeline_minutes_estimate": number,
-      "timeline_explanation": string,
-      "flagged_inconsistencies": string[],
-      "computed_dilutions": [{"reagent": string, "calculation": string, "instruction": string}]
-    }
-  `;
-
-  try {
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: { parts: [{ text: promptText }] },
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: consistencySchema,
-        temperature: 0.1, // Deterministic
-      }
-    });
-
-    const text = response.text;
-    if (!text) throw new Error("No response from consistency check model");
-    return JSON.parse(text) as ConsistencyCheckResult;
-  } catch (error: any) {
-    console.error("Consistency Check Failed:", error);
-    throw new Error("Failed to run consistency checks.");
-  }
+  return runDeterministicConsistencyCheck(extractionJson);
 };
-
-// --- New Agentic Workflows ---
 
 export const runVirtualSimulation = async ({
-  extractionJson
+  extractionJson,
 }: {
-  extractionJson: ProtocolExtraction
+  extractionJson: ProtocolExtraction;
 }): Promise<SimulationLog[]> => {
-  const ai = getAiClient();
-  const modelId = "gemini-2.5-flash";
-  
-  const promptText = `
-    Act as a "Virtual Laboratory Robot". You are attempting to physically execute this protocol based ONLY on the provided JSON.
-    
-    Protocol: ${JSON.stringify(extractionJson)}
-    
-    Task:
-    Go through the steps 1 by 1.
-    For each step, simulate the physical action.
-    - If a volume is missing, you cannot proceed safely -> Log "Critical Failure" or "Warning".
-    - If a container type is not specified (e.g. "Transfer to tube" but doesn't say 1.5ml or 15ml), Log "Warning".
-    - If logic flows correctly, Log "Success" and update the state (e.g. "Sample is now in pellet").
-    - If there is a "ghost step" (e.g. discard supernatant, but next step analyzes supernatant), Log "Critical Failure".
-
-    Output a JSON list of logs.
-  `;
-
-  try {
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: { parts: [{ text: promptText }] },
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: simulationSchema,
-        temperature: 0.1,
-      }
-    });
-
-    const text = response.text;
-    if (!text) throw new Error("No response from simulation model");
-    const result = JSON.parse(text);
-    return result.simulation_logs;
-  } catch (error: any) {
-    console.error("Virtual Simulation Failed:", error);
-    throw new Error("Failed to run virtual simulation.");
-  }
+  return extractionJson.steps.map((step, idx) => {
+    const missingParams = [
+      !step.parameters.volume && !step.parameters.concentration ? 'volume/concentration' : null,
+      !step.parameters.time ? 'duration' : null,
+    ].filter(Boolean);
+    const status: SimulationLog['status'] =
+      missingParams.length >= 2 ? 'Warning' : 'Success';
+    return {
+      stepId: idx + 1,
+      action: step.action,
+      status,
+      simulation_note:
+        missingParams.length > 0
+          ? `Deterministic preflight: missing ${missingParams.join(' and ')}.`
+          : 'All key step parameters explicitly populated.',
+      state_change: step.phase ? `Completed phase step (${step.phase})` : 'Step executed',
+    };
+  });
 };
 
 export const validateMaterials = async ({
-  extractionJson
+  extractionJson,
 }: {
-  extractionJson: ProtocolExtraction
+  extractionJson: ProtocolExtraction;
 }): Promise<MaterialValidation[]> => {
-  const ai = getAiClient();
-  const modelId = "gemini-3-pro-preview";
-  
-  const materialsToCheck = extractionJson.materials.filter(m => m.category === 'reagent' || m.category === 'equipment');
-  const materialsList = materialsToCheck.map(m => `${m.name} ${m.vendor ? `(${m.vendor})` : ''} ${m.identifier ? `[ID: ${m.identifier}]` : ''}`).join('\n');
-
-  if (materialsToCheck.length === 0) return [];
-
-  const promptText = `
-    You are a Procurement Specialist. Validate these scientific materials.
-    
-    Materials:
-    ${materialsList}
-    
-    Task:
-    Search for each item.
-    - Does the vendor exist?
-    - Does the product/catalog number exist?
-    - Is it discontinued?
-    
-    Return a structured validation list.
-  `;
-
-  try {
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: { parts: [{ text: promptText }] },
-      config: {
-        responseSchema: validationSchema, // Using schema with tool use is tricky, usually we let it return text then parse, but Gemini 3 supports schema + search well.
-        tools: [{ googleSearch: {} }],
-        responseMimeType: "application/json"
-      }
-    });
-    
-    // Sometimes Google Search tool + JSON schema can be finicky. 
-    // If it fails to return strict JSON, we might need a fallback, but Gemini 3 Pro is usually good.
-    const text = response.text;
-    if (!text) throw new Error("No response from material validation");
-    
-    // Clean potential markdown blocks
-    const cleanText = text.replace(/```json/g, '').replace(/```/g, '').trim();
-    const result = JSON.parse(cleanText);
-    return result.material_validations;
-
-  } catch (error: any) {
-    console.error("Material Validation Failed:", error);
-    // Return empty list rather than crashing, as search might quota limit
-    return [];
-  }
+  return extractionJson.materials.map((m) => ({
+    material_name: m.name,
+    catalog_number: m.identifier,
+    status: m.vendor && m.identifier ? 'Verified' : 'Ambiguous',
+    search_finding:
+      m.vendor && m.identifier
+        ? `Offline check: vendor (${m.vendor}) and identifier (${m.identifier}) are present.`
+        : 'Offline check: missing vendor or catalog/RRID identifier (network lookup disabled in strict offline mode).',
+  }));
 };
 
 export const runStatisticalAnalysis = async ({
-  extractionJson
+  extractionJson,
 }: {
-  extractionJson: ProtocolExtraction
+  extractionJson: ProtocolExtraction;
 }): Promise<StatisticalAnalysisResult> => {
-  const ai = getAiClient();
-  const modelId = "gemini-2.5-flash";
-
-  const promptText = `
-    Act as a Senior Biostatistician. Review this protocol for statistical rigor.
-    
-    Focus Areas:
-    1. Sample Size (n): Is it explicitly stated? Is it sufficient?
-    2. Statistical Tests: Are specific tests (t-test, ANOVA) named? Are they appropriate for the described experiment design?
-    3. Replicates: Does it distinguish between technical replicates (same tube) vs biological replicates (different animals/cultures)?
-    4. Power Analysis: Is there any mention of power calculation?
-
-    Protocol Data:
-    Controls/Replicates: ${JSON.stringify(extractionJson.controls_and_replicates)}
-    Analysis Section: ${JSON.stringify(extractionJson.analysis)}
-    Steps: ${JSON.stringify(extractionJson.steps)}
-    
-    Output strictly in JSON.
-  `;
-
-  try {
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: { parts: [{ text: promptText }] },
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: statisticalSchema,
-        temperature: 0.1,
-      }
-    });
-
-    const text = response.text;
-    if (!text) throw new Error("No response from statistical analysis model");
-    return JSON.parse(text) as StatisticalAnalysisResult;
-
-  } catch (error: any) {
-    console.error("Statistical Analysis Failed:", error);
-    throw new Error("Failed to run statistical analysis.");
-  }
+  const hasReplicates = extractionJson.controls_and_replicates.length > 0;
+  const hasStats = extractionJson.analysis.stats.length > 0;
+  return {
+    summary:
+      hasReplicates && hasStats
+        ? 'Protocol documents controls/replicates and named statistical tests.'
+        : 'Protocol is missing explicit biological replicate counts or named statistical methods.',
+    findings: [
+      {
+        aspect: 'Replicates',
+        status: hasReplicates ? 'Robust' : 'Critical',
+        observation: hasReplicates
+          ? `${extractionJson.controls_and_replicates.length} control/replicate statement(s) detected.`
+          : 'No biological or technical replicate statements detected.',
+        recommendation: 'State independent experimental unit (n) and technical replicates explicitly.',
+      },
+      {
+        aspect: 'Statistical Test',
+        status: hasStats ? 'Robust' : 'Warning',
+        observation: hasStats
+          ? `${extractionJson.analysis.stats.length} statistical test reference(s) detected.`
+          : 'No statistical test named.',
+        recommendation: 'Specify exact test, multiple-testing correction, and prespecified primary endpoint.',
+      },
+    ],
+  };
 };
 
 export const runDeepAnalysis = async ({
-  extractionJson
+  extractionJson,
 }: {
-  extractionJson: ProtocolExtraction
+  extractionJson: ProtocolExtraction;
 }): Promise<DeepAnalysisResult> => {
-  // Run agents sequentially to avoid rate limits and improve stability during demo
-  
-  let simulationLogs: SimulationLog[] = [];
-  try {
-    simulationLogs = await runVirtualSimulation({ extractionJson });
-  } catch (e) {
-    console.warn("Virtual Simulation Agent failed:", e);
-    // Add a fallback error log for UI
-    simulationLogs = [{
-       stepId: 0,
-       action: "Agent Error",
-       status: "Critical Failure",
-       simulation_note: "The virtual simulation agent encountered an error or timeout.",
-       state_change: "Unknown"
-    }];
-  }
-
-  let materialValidations: MaterialValidation[] = [];
-  try {
-    materialValidations = await validateMaterials({ extractionJson });
-  } catch (e) {
-    console.warn("Material Validation Agent failed:", e);
-  }
-
-  let statisticalAnalysis: StatisticalAnalysisResult = { 
-     summary: "Statistical analysis agent encountered an error.", 
-     findings: [] 
-  };
-  try {
-    statisticalAnalysis = await runStatisticalAnalysis({ extractionJson });
-  } catch (e) {
-    console.warn("Statistical Analysis Agent failed:", e);
-  }
-
-  return {
-    simulation_logs: simulationLogs,
-    material_validations: materialValidations,
-    statistical_analysis: statisticalAnalysis
-  };
+  const [simulation_logs, material_validations, statistical_analysis] = await Promise.all([
+    runVirtualSimulation({ extractionJson }),
+    validateMaterials({ extractionJson }),
+    runStatisticalAnalysis({ extractionJson }),
+  ]);
+  return { simulation_logs, material_validations, statistical_analysis };
 };
-
-
-// --- Visual Generation ---
 
 export const generateRunbookInfographic = async ({
   runbookMarkdown,
   scorecard,
-  topIssues,
-  quality = 'fast',
-  aspectRatio = '16:9',
-  imageSize = '2K'
 }: {
   runbookMarkdown: string;
   scorecard: ReproScore;
@@ -964,312 +541,230 @@ export const generateRunbookInfographic = async ({
   aspectRatio?: '16:9' | '9:16' | '1:1' | '4:3' | '3:4';
   imageSize?: '1K' | '2K' | '4K';
 }): Promise<string> => {
-  const modelId = quality === 'fast' ? 'gemini-2.5-flash-image' : 'gemini-3-pro-image-preview';
-  
-  // Construct a prompt that summarizes the runbook into visual instructions
-  const promptText = `
-    Create a high-quality scientific infographic summarizing this protocol runbook.
-    
-    DATA SOURCE:
-    Reproducibility Score: ${scorecard.total}/100
-    
-    Top Warnings:
-    ${topIssues.slice(0, 3).map(i => `- ${i.description}`).join('\n')}
+  const stepLines = runbookMarkdown
+    .split('\n')
+    .filter((l) => l.trim().startsWith('- [ ]'))
+    .slice(0, 6)
+    .map((l) => l.replace(/^- \[ \]\s*/, '').replace(/\*\*/g, '').slice(0, 64));
 
-    Protocol Steps Summary (Visualize as a flowchart or timeline):
-    ${runbookMarkdown.substring(0, 3000)}... [Truncated for prompt limits]
+  const boxes = stepLines
+    .map(
+      (line, i) =>
+        `<rect x="40" y="${110 + i * 70}" width="880" height="52" rx="8" fill="#f8fafc" stroke="#0072B2" stroke-width="1.5"/>` +
+        `<text x="60" y="${142 + i * 70}" font-family="Arimo, Arial, sans-serif" font-size="14" fill="#1e293b">${line.replace(/[<>&]/g, '')}</text>`
+    )
+    .join('');
 
-    DESIGN STYLE:
-    - Clean, modern vector-style infographic.
-    - White background.
-    - Professional scientific aesthetic (blue/slate color palette).
-    - Use simple icons for steps (pipettes, tubes, microscopes).
-    - NO realistic photos. 
-    - Text must be legible. 
-    - IMPORTANT: Do not invent parameters. If a value is missing in the text, label it as "TBD".
-    - Layout: Horizontal timeline or flowchart.
-    - **CRITICAL: Ensure generous whitespace margins around all sides (top, bottom, left, right) so no text or graphic elements are cut off at the edges.**
-  `;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="960" height="560" viewBox="0 0 960 560">
+    <rect width="960" height="560" fill="#ffffff"/>
+    <text x="40" y="54" font-family="Arimo, Arial, sans-serif" font-size="24" font-weight="bold" fill="#0f172a">ProtoSense Offline Runbook Summary</text>
+    <text x="40" y="82" font-family="Arimo, Arial, sans-serif" font-size="15" fill="#475569">Reproducibility Score: ${scorecard.total}/100 (Export to FigSmith for publication layout)</text>
+    ${boxes}
+  </svg>`;
 
-  try {
-    const config: any = {
-      imageConfig: {
-        aspectRatio: aspectRatio,
-      }
-    };
-
-    // Only add imageSize for the pro model
-    if (quality === 'pro') {
-      config.imageConfig.imageSize = imageSize;
-    }
-
-    // Always use a fresh client to pick up any newly selected API keys
-    const freshAi = getAiClient();
-    const response = await freshAi.models.generateContent({
-      model: modelId,
-      contents: { parts: [{ text: promptText }] },
-      config: config
-    });
-
-    // Iterate through parts to find the image
-    const candidates = response.candidates;
-    if (candidates && candidates.length > 0 && candidates[0].content && candidates[0].content.parts) {
-      for (const part of candidates[0].content.parts) {
-        if (part.inlineData && part.inlineData.data) {
-          return `data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`;
-        }
-      }
-    }
-    
-    throw new Error("No image data found in response.");
-
-  } catch (error: any) {
-    console.error("Infographic Generation Failed:", error);
-    throw new Error(error.message || "Failed to generate infographic.");
-  }
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 };
 
 export const editRunbookInfographic = async ({
   imageBase64,
-  prompt,
-  quality = 'fast',
-  aspectRatio = '16:9'
 }: {
   imageBase64: string;
   prompt: string;
   quality: 'fast' | 'pro';
   aspectRatio?: '16:9' | '9:16' | '1:1' | '4:3' | '3:4';
 }): Promise<string> => {
-  const modelId = quality === 'fast' ? 'gemini-2.5-flash-image' : 'gemini-3-pro-image-preview';
-  
-  // Extract base64 data from data URL
-  const base64Data = imageBase64.replace(/^data:image\/\w+;base64,/, "");
-  const mimeType = imageBase64.match(/^data:([^;]+);/)?.[1] || "image/png";
-
-  try {
-    // Always use a fresh client to pick up any newly selected API keys
-    const freshAi = getAiClient();
-    
-    const response = await freshAi.models.generateContent({
-      model: modelId,
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              data: base64Data,
-              mimeType: mimeType,
-            },
-          },
-          {
-            text: `Edit the provided infographic based on this instruction: ${prompt}. Maintain the same scientific aesthetic and layout style.`
-          },
-        ],
-      },
-      config: {
-        imageConfig: {
-          aspectRatio: aspectRatio,
-        }
-      }
-    });
-
-    const candidates = response.candidates;
-    if (candidates && candidates.length > 0 && candidates[0].content && candidates[0].content.parts) {
-      for (const part of candidates[0].content.parts) {
-        if (part.inlineData && part.inlineData.data) {
-          return `data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`;
-        }
-      }
-    }
-    
-    throw new Error("No image data found in response.");
-
-  } catch (error: any) {
-    console.error("Infographic Editing Failed:", error);
-    throw new Error(error.message || "Failed to edit infographic.");
-  }
+  return imageBase64;
 };
 
 export const cleanupSketchToDiagram = async ({
   imageBase64,
   mimeType,
-  userIntent
 }: {
   imageBase64: string;
   mimeType: string;
   userIntent?: string;
 }): Promise<{ cleanedDiagramPng: string; questions: string[] }> => {
-  const ai = getAiClient();
-  const modelId = "gemini-2.5-flash-image";
-  
-  const promptText = `
-    You are an expert scientific illustrator.
-    Task: Redraw the provided handwritten sketch or layout into a clean, professional, high-contrast, vector-style diagram.
-    
-    Instructions:
-    1. Preserve the layout, structure, and all readable text exactly.
-    2. Style: White background, clean black lines, readable sans-serif text.
-    3. If any text is illegible, do NOT guess. Replace it with "UNREADABLE" in the diagram.
-    4. If there were unreadable parts or ambiguities, list them as text questions at the end of the response.
-    
-    User Context/Intent: ${userIntent || "None provided. Just clean up the diagram."}
-  `;
-
-  const parts = [
-    {
-      inlineData: {
-        mimeType: mimeType,
-        data: imageBase64
-      }
-    },
-    { text: promptText }
-  ];
-
-  try {
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: { parts },
-      // Image generation usually doesn't use responseMimeType: application/json
-      config: {
-        imageConfig: {
-          aspectRatio: "1:1" // Default square for generic sketches
-        }
-      }
-    });
-
-    let cleanedDiagramPng = "";
-    let questions: string[] = [];
-    let fullText = "";
-
-    const candidates = response.candidates;
-    if (candidates && candidates.length > 0 && candidates[0].content && candidates[0].content.parts) {
-      for (const part of candidates[0].content.parts) {
-        if (part.inlineData && part.inlineData.data) {
-          cleanedDiagramPng = `data:${part.inlineData.mimeType || 'image/png'};base64,${part.inlineData.data}`;
-        } else if (part.text) {
-          fullText += part.text;
-        }
-      }
-    }
-
-    if (!cleanedDiagramPng) {
-      throw new Error("No diagram generated. Please try again.");
-    }
-
-    // Parse questions from text if any
-    if (fullText) {
-      // Split by newlines and filter for question-like sentences or bullets
-      questions = fullText.split('\n')
-        .map(line => line.trim())
-        .filter(line => line.length > 0 && (line.endsWith('?') || line.toLowerCase().includes('unreadable')));
-    }
-
-    return { cleanedDiagramPng, questions };
-
-  } catch (error: any) {
-    console.error("Sketch Cleanup Failed:", error);
-    throw new Error(error.message || "Failed to clean up diagram.");
-  }
+  return {
+    cleanedDiagramPng: `data:${mimeType};base64,${imageBase64}`,
+    questions: [
+      'Offline mode active: hand off vector diagram editing to FigSmith or configure local OSI Ollama/BYOK proxy.',
+    ],
+  };
 };
 
 export const initializeChat = async (input: FileInput): Promise<void> => {
-  const ai = getAiClient();
-  const modelId = "gemini-2.5-flash";
-  
-  // Basic system instruction
-  const systemInstruction = `You are ProtoSense, an expert scientific reproducibility assistant. 
-  You help scientists refine their methods sections. 
-  You have access to the user's uploaded protocol. Answer questions about it, clarify ambiguities, and explain scientific standards.
-  Be concise, professional, and helpful.`;
-
-  chatSession = ai.chats.create({
-    model: modelId,
-    config: {
-      systemInstruction,
-    }
-  });
-
-  const parts = [];
-  if (input.type === 'pdf') {
-      parts.push({
-        inlineData: {
-          mimeType: 'application/pdf',
-          data: input.content
-        }
-      });
-      parts.push({ text: "Here is the protocol PDF I am working on." });
-  } else {
-      parts.push({ text: `Here is the protocol text:\n${input.content}` });
-  }
-
-  // Send the initial document
-  await chatSession.sendMessage({ message: parts });
-};
-
-export const sendMessageToChat = async (message: string): Promise<string> => {
-  if (!chatSession) throw new Error("Chat not initialized");
-  const result = await chatSession.sendMessage({ message });
-  return result.text;
+  chatHistory = [
+    {
+      role: 'system',
+      content:
+        'You are ProtoSense, a local scientific protocol reproducibility assistant. Cite only explicit protocol details.',
+    },
+    {
+      role: 'user',
+      content:
+        input.type === 'text'
+          ? `Protocol text:\n${input.content}`
+          : `Uploaded PDF protocol: ${input.name ?? 'document.pdf'}`,
+    },
+  ];
 };
 
 export const updateChatWithExtraction = async (extraction: ProtocolExtraction): Promise<void> => {
-  if (!chatSession) return;
-  const prompt = `Here is the structured extraction of the protocol data. Use this to understand specific details like missing fields, steps, and materials:\n${JSON.stringify(extraction)}`;
-  await chatSession.sendMessage({ message: prompt });
+  activeExtraction = extraction;
+  chatHistory.push({
+    role: 'user',
+    content: `Structured extraction: ${JSON.stringify(extraction)}`,
+  });
 };
 
-export const fetchReportingChecklist = async ({ guidelineType }: { guidelineType: string }): Promise<Checklist> => {
-    const ai = getAiClient();
-    const modelId = "gemini-3-pro-preview";
-    const prompt = `
-      Find the official reporting checklist guidelines for: ${guidelineType}.
-      Examples include MIQE for qPCR, ARRIVE for animal studies, etc.
-      
-      Extract the key requirements into a structured checklist.
-      Include citations to the official publication or website.
-    `;
-    
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: prompt,
-      config: {
-        tools: [{ googleSearch: {} }],
-        responseMimeType: "application/json",
-        responseSchema: checklistSchema,
-      }
-    });
+export const sendMessageToChat = async (message: string): Promise<string> => {
+  chatHistory.push({ role: 'user', content: message });
+  const reply = await requestLlmCompletion(chatHistory).catch(() => null);
+  if (reply) {
+    chatHistory.push({ role: 'assistant', content: reply });
+    return reply;
+  }
 
-    const text = response.text;
-    if (!text) throw new Error("No response");
-    return JSON.parse(text) as Checklist;
+  // Deterministic offline response grounded in activeExtraction
+  const ext = activeExtraction;
+  if (!ext) {
+    return 'Offline mode active: analyze a protocol first, or enable the local OSI Ollama / BYOK proxy (127.0.0.1) for interactive chat.';
+  }
+  const lower = message.toLowerCase();
+  if (lower.includes('control') || lower.includes('missing')) {
+    const missing = ext.missing_fields.map((f) => `${f.field} (${f.severity})`).join('; ');
+    return missing
+      ? `Offline audit flagged missing items: ${missing}.`
+      : 'No missing fields were flagged in the current extraction.';
+  }
+  if (lower.includes('time') || lower.includes('duration') || lower.includes('timeline')) {
+    const check = runDeterministicConsistencyCheck(ext);
+    return check.timeline_explanation;
+  }
+  return `Offline summary: ${ext.steps.length} step(s), ${ext.materials.length} material(s), ${ext.controls_and_replicates.length} control/replicate note(s), ${ext.missing_fields.length} missing field(s). Enable loopback Ollama (127.0.0.1:11434) for free-form Q&A.`;
 };
 
-export const compareProtocolToChecklist = async ({ checklistJson, extractionJson }: { checklistJson: Checklist, extractionJson: ProtocolExtraction }): Promise<ChecklistComparisonResult> => {
-    const ai = getAiClient();
-    const modelId = "gemini-3-pro-preview";
-    const prompt = `
-      Compare the provided Protocol Extraction against the Reporting Checklist.
-      
-      Checklist: ${JSON.stringify(checklistJson)}
-      Protocol: ${JSON.stringify(extractionJson)}
-      
-      For each checklist item, determine if the protocol covers it.
-      - Covered: Explicitly mentioned.
-      - Partial: Vaguely mentioned.
-      - Missing: Not found.
-      
-      Provide evidence quotes or fix suggestions.
-    `;
-    
-    const response = await ai.models.generateContent({
-      model: modelId,
-      contents: prompt,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: comparisonSchema, 
-      }
-    });
+const OFFLINE_CHECKLISTS: Record<string, Checklist> = {
+  miqe: {
+    checklistName: 'MIQE (Minimum Information for Publication of Quantitative Real-Time PCR Experiments)',
+    items: [
+      { id: 'MIQE-1', requirement: 'Experimental design & biological unit n', whyItMatters: 'Defines independent replicates.', severity: 'Essential' },
+      { id: 'MIQE-2', requirement: 'Primer/probe sequences or validated assay IDs', whyItMatters: 'Required to verify amplicon specificity.', severity: 'Essential' },
+      { id: 'MIQE-3', requirement: 'Calibration curve slope, PCR efficiency (90-110%), and R²', whyItMatters: 'Quantifies assay linearity.', severity: 'Essential' },
+      { id: 'MIQE-4', requirement: 'NTC and no-RT negative controls reported', whyItMatters: 'Detects gDNA or reagent contamination.', severity: 'Essential' },
+      { id: 'MIQE-5', requirement: 'Melt curve or gel specificity verification', whyItMatters: 'Confirms single amplicon.', severity: 'Recommended' },
+    ],
+    citations: [{ uri: 'https://doi.org/10.1373/clinchem.2008.112797', title: 'Bustin et al., Clinical Chemistry (2009) - The MIQE Guidelines' }],
+  },
+  arrive: {
+    checklistName: 'ARRIVE 2.0 (Animal Research: Reporting of In Vivo Experiments)',
+    items: [
+      { id: 'ARRIVE-1', requirement: 'Study design & experimental unit definition', whyItMatters: 'Prevents pseudoreplication.', severity: 'Essential' },
+      { id: 'ARRIVE-2', requirement: 'Exact sample size (n) and power justification', whyItMatters: 'Supports statistical validity.', severity: 'Essential' },
+      { id: 'ARRIVE-3', requirement: 'Inclusion and exclusion criteria prespecified', whyItMatters: 'Prevents selective reporting.', severity: 'Essential' },
+      { id: 'ARRIVE-4', requirement: 'Randomization and blinding procedures', whyItMatters: 'Mitigates allocation and assessment bias.', severity: 'Essential' },
+      { id: 'ARRIVE-5', requirement: 'Statistical methods and software versions', whyItMatters: 'Ensures analytical reproducibility.', severity: 'Essential' },
+    ],
+    citations: [{ uri: 'https://doi.org/10.1371/journal.pbio.3000410', title: 'Percie du Sert et al., PLOS Biology (2020) - ARRIVE Guidelines 2.0' }],
+  },
+};
 
-    const text = response.text;
-    if (!text) throw new Error("No response");
-    return JSON.parse(text) as ChecklistComparisonResult;
+export const fetchReportingChecklist = async ({
+  guidelineType,
+}: {
+  guidelineType: string;
+}): Promise<Checklist> => {
+  const lower = guidelineType.toLowerCase();
+  if (lower.includes('miqe') || lower.includes('qpcr')) return OFFLINE_CHECKLISTS.miqe;
+  if (lower.includes('arrive') || lower.includes('animal')) return OFFLINE_CHECKLISTS.arrive;
+  return {
+    checklistName: `${guidelineType} (MDAR Core Reproducibility Checklist)`,
+    items: [
+      { id: 'MDAR-1', requirement: 'Unique reagent/material identifiers (vendor + catalog/RRID)', whyItMatters: 'Enables unambiguous sourcing.', severity: 'Essential' },
+      { id: 'MDAR-2', requirement: 'Explicit controls and biological replicate counts (n)', whyItMatters: 'Establishes experimental validity.', severity: 'Essential' },
+      { id: 'MDAR-3', requirement: 'Complete step parameters (time, temperature, volume, concentration)', whyItMatters: 'Enables bench replication.', severity: 'Essential' },
+      { id: 'MDAR-4', requirement: 'Quantitative QC acceptance criteria', whyItMatters: 'Defines pass/fail quality gates.', severity: 'Essential' },
+      { id: 'MDAR-5', requirement: 'Named statistical tests and software versions', whyItMatters: 'Ensures computational reproducibility.', severity: 'Recommended' },
+    ],
+    citations: [{ uri: 'https://doi.org/10.1073/pnas.2102483118', title: 'Macleod et al., PNAS (2021) - MDAR Framework' }],
+  };
+};
+
+export const compareProtocolToChecklist = async ({
+  checklistJson,
+  extractionJson,
+}: {
+  checklistJson: Checklist;
+  extractionJson: ProtocolExtraction;
+}): Promise<ChecklistComparisonResult> => {
+  const items = checklistJson.items.map((item) => {
+    const req = item.requirement.toLowerCase();
+    if (req.includes('reagent') || req.includes('identifier') || req.includes('primer')) {
+      const identified = extractionJson.materials.filter((m) => m.vendor || m.identifier).length;
+      const status =
+        extractionJson.materials.length > 0 && identified === extractionJson.materials.length
+          ? 'Covered'
+          : identified > 0
+            ? 'Partial'
+            : 'Missing';
+      return {
+        itemId: item.id,
+        requirement: item.requirement,
+        status: status as 'Covered' | 'Partial' | 'Missing',
+        evidence: `${identified}/${extractionJson.materials.length} materials carry vendor or catalog ID.`,
+        fixSuggestion: status === 'Covered' ? null : 'Add vendor and catalog/RRID for every reagent.',
+      };
+    }
+    if (req.includes('control') || req.includes('replicate') || req.includes('sample size') || req.includes('unit')) {
+      const covered = extractionJson.controls_and_replicates.length > 0;
+      return {
+        itemId: item.id,
+        requirement: item.requirement,
+        status: (covered ? 'Covered' : 'Missing') as 'Covered' | 'Partial' | 'Missing',
+        evidence: covered ? extractionJson.controls_and_replicates[0].description : null,
+        fixSuggestion: covered ? null : 'Specify negative/positive controls and independent biological unit n.',
+      };
+    }
+    if (req.includes('qc') || req.includes('efficiency') || req.includes('melt')) {
+      const withCriteria = extractionJson.qc_checks.filter((q) => q.acceptance_criteria !== null).length;
+      const status =
+        withCriteria > 0 ? 'Covered' : extractionJson.qc_checks.length > 0 ? 'Partial' : 'Missing';
+      return {
+        itemId: item.id,
+        requirement: item.requirement,
+        status: status as 'Covered' | 'Partial' | 'Missing',
+        evidence: extractionJson.qc_checks[0]?.measurement ?? null,
+        fixSuggestion: status === 'Covered' ? null : 'Add numeric QC acceptance thresholds.',
+      };
+    }
+    if (req.includes('stat') || req.includes('software')) {
+      const covered =
+        extractionJson.analysis.stats.length > 0 || extractionJson.analysis.software.length > 0;
+      return {
+        itemId: item.id,
+        requirement: item.requirement,
+        status: (covered ? 'Covered' : 'Missing') as 'Covered' | 'Partial' | 'Missing',
+        evidence: extractionJson.analysis.stats[0]?.test ?? extractionJson.analysis.software[0]?.name ?? null,
+        fixSuggestion: covered ? null : 'Document statistical tests and exact software versions.',
+      };
+    }
+    const detailedSteps = extractionJson.steps.filter(
+      (s) => Object.values(s.parameters).filter((v) => v !== null).length >= 2
+    ).length;
+    const status =
+      extractionJson.steps.length > 0 && detailedSteps === extractionJson.steps.length
+        ? 'Covered'
+        : detailedSteps > 0
+          ? 'Partial'
+          : 'Missing';
+    return {
+      itemId: item.id,
+      requirement: item.requirement,
+      status: status as 'Covered' | 'Partial' | 'Missing',
+      evidence: `${detailedSteps}/${extractionJson.steps.length} steps have >=2 explicit parameters.`,
+      fixSuggestion: status === 'Covered' ? null : 'Populate explicit time, temperature, volume, and concentration.',
+    };
+  });
+
+  return { checklistName: checklistJson.checklistName, items };
 };
